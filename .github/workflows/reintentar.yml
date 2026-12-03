@@ -1,0 +1,122 @@
+name: Reintentar VM Oracle
+
+on:
+  schedule:
+    - cron: "17 * * * *"   # cada hora (cada tanda dura ~54 min)
+  workflow_dispatch:        # botón para lanzarlo a mano
+
+concurrency:
+  group: reintentar-oracle
+  cancel-in-progress: false
+
+permissions:
+  actions: write   # para desactivarse solo cuando lo consiga
+  issues: write    # para avisarte con un issue (te llega por email)
+
+jobs:
+  reintentar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
+      GH_TOKEN: ${{ github.token }}
+      NOMBRE: web-arm
+      OCPUS: "1"
+      RAM: "6"
+      ESPERA: "90"       # segundos entre intentos
+      DURACION: "3240"   # 54 minutos por tanda
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar OCI CLI
+        run: pip install --quiet oci-cli
+
+      - name: Configurar credenciales
+        env:
+          OCI_CONFIG: ${{ secrets.OCI_CONFIG }}
+          OCI_KEY: ${{ secrets.OCI_KEY }}
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: |
+          mkdir -p ~/.oci
+          printf '%s\n' "$OCI_CONFIG" | sed 's/\r$//' > ~/.oci/config
+          printf '%s\n' "$OCI_KEY" | sed 's/\r$//' > ~/.oci/key.pem
+          printf '%s\n' "$SSH_PUBLIC_KEY" | sed 's/\r$//' > ~/.oci/ssh.pub
+          grep -q '^\[DEFAULT\]' ~/.oci/config || sed -i '1i [DEFAULT]' ~/.oci/config
+          if grep -q '^key_file=' ~/.oci/config; then
+            sed -i "s|^key_file=.*|key_file=$HOME/.oci/key.pem|" ~/.oci/config
+          else
+            echo "key_file=$HOME/.oci/key.pem" >> ~/.oci/config
+          fi
+          chmod 600 ~/.oci/config ~/.oci/key.pem
+
+      - name: Intentar crear la maquina
+        run: |
+          set +e +o pipefail
+          COMP=$(grep '^tenancy=' ~/.oci/config | head -1 | cut -d= -f2 | tr -d ' ')
+
+          AD=$(oci iam availability-domain list --compartment-id "$COMP" \
+            --query 'data[0].name' --raw-output 2>/dev/null)
+          if [ -z "$AD" ]; then
+            echo "❌ No puedo conectar con Oracle. Revisa los secrets OCI_CONFIG y OCI_KEY."
+            exit 1
+          fi
+          SUBNET=$(oci network subnet list --compartment-id "$COMP" --all \
+            --query 'data[?"prohibit-public-ip-on-vnic"==`false`] | [0].id' --raw-output 2>/dev/null)
+          IMAGE=$(oci compute image list --compartment-id "$COMP" --all \
+            --operating-system "Canonical Ubuntu" --operating-system-version "24.04" \
+            --shape VM.Standard.A1.Flex --sort-by TIMECREATED --sort-order DESC \
+            --query 'data[0].id' --raw-output 2>/dev/null)
+          if [[ "$SUBNET" != ocid1.* || "$IMAGE" != ocid1.* ]]; then
+            echo "❌ No encuentro la subred pública o la imagen de Ubuntu."
+            exit 1
+          fi
+          echo "Conectado con Oracle. Subred e imagen encontradas."
+
+          buscar_instancia() {
+            oci compute instance list --compartment-id "$COMP" --display-name "$NOMBRE" \
+              --query "data[?\"lifecycle-state\"!='TERMINATED'] | [0].id" --raw-output 2>/dev/null
+          }
+
+          avisar_y_parar() {
+            echo "✅ ¡Máquina creada!"
+            gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "✅ Máquina de Oracle creada" \
+              --body "Ya tienes la máquina '$NOMBRE'. Mira su IP pública en la consola de Oracle (Compute → Instances) y conéctate desde el Cloud Shell con: ssh -i ~/.ssh/oci_vm ubuntu@TU_IP. El reintento automático se ha desactivado."
+            gh workflow disable reintentar.yml --repo "$GITHUB_REPOSITORY"
+          }
+
+          INICIO=$(date +%s)
+          n=0
+          while [ $(( $(date +%s) - INICIO )) -lt "$DURACION" ]; do
+            ID=$(buscar_instancia)
+            if [[ "$ID" == ocid1.* ]]; then
+              avisar_y_parar
+              exit 0
+            fi
+
+            n=$((n+1))
+            SALIDA=$(oci compute instance launch --compartment-id "$COMP" \
+              --availability-domain "$AD" --display-name "$NOMBRE" \
+              --shape VM.Standard.A1.Flex \
+              --shape-config "{\"ocpus\":$OCPUS,\"memoryInGBs\":$RAM}" \
+              --image-id "$IMAGE" --subnet-id "$SUBNET" --assign-public-ip true \
+              --ssh-authorized-keys-file ~/.oci/ssh.pub 2>&1)
+            CODIGO=$?
+
+            if [ $CODIGO -eq 0 ]; then
+              continue
+            elif grep -qi "capacity" <<<"$SALIDA"; then
+              echo "[$(date '+%H:%M:%S')] Intento $n: sin capacidad"
+            elif grep -qi "TooManyRequests" <<<"$SALIDA"; then
+              echo "[$(date '+%H:%M:%S')] Intento $n: demasiadas peticiones, espero más"
+              sleep 60
+            else
+              echo "❌ Error inesperado:"
+              grep -E '"(code|message)"' <<<"$SALIDA" || echo "$SALIDA" | head -5
+              exit 1
+            fi
+            sleep "$ESPERA"
+          done
+          echo "Fin de esta tanda ($n intentos). La siguiente empieza en la próxima hora."
