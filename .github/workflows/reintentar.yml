@@ -2,7 +2,7 @@ name: Reintentar VM Oracle
 
 on:
   schedule:
-    - cron: "17 * * * *"   # cada hora (cada tanda dura ~54 min)
+    - cron: "17 */6 * * *" # respaldo: cada 6 horas
   workflow_dispatch:        # botón para lanzarlo a mano
 
 concurrency:
@@ -10,13 +10,13 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  actions: write   # para desactivarse solo cuando lo consiga
+  actions: write   # para relanzarse y desactivarse solo
   issues: write    # para avisarte con un issue (te llega por email)
 
 jobs:
   reintentar:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 340
     env:
       OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
       GH_TOKEN: ${{ github.token }}
@@ -24,9 +24,9 @@ jobs:
       OCPUS: "1"
       RAM: "6"
       ESPERA: "90"       # segundos entre intentos
-      DURACION: "3240"   # 54 minutos por tanda
+      DURACION: "19800"  # 5 h 30 min por tanda
     steps:
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -119,4 +119,5 @@ jobs:
             fi
             sleep "$ESPERA"
           done
-          echo "Fin de esta tanda ($n intentos). La siguiente empieza en la próxima hora."
+          echo "Fin de esta tanda ($n intentos). Lanzo la siguiente."
+          gh workflow run reintentar.yml --repo "$GITHUB_REPOSITORY"
